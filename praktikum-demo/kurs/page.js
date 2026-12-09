@@ -31,7 +31,7 @@ function setLanguage(language) {
 
 function anonymousVisitor() {
   if (!visitorId) {
-    visitorId = crypto.randomUUID();
+    visitorId = crypto.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
     try {
       const key = 'praktikum-anon-visitor';
       visitorId = localStorage.getItem(key) || visitorId;
@@ -54,9 +54,8 @@ function track(event) {
     path: location.pathname
   });
   const endpoint = 'https://praktikum-cms-api.onrender.com/event';
-  const body = new Blob([payload], { type: 'application/json' });
-  if (!navigator.sendBeacon?.(endpoint, body)) {
-    fetch(endpoint, { method: 'POST', body, keepalive: true }).catch(() => {});
+  if (!navigator.sendBeacon?.(endpoint, payload)) {
+    fetch(endpoint, { method: 'POST', body: payload, keepalive: true, credentials: 'omit' }).catch(() => {});
   }
 }
 
