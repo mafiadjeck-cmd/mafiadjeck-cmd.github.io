@@ -12,9 +12,11 @@ const redisUrl = process.env.REDIS_URL;
 const adminKey = process.env.ADMIN_KEY;
 const backupExportEnabled = process.env.ENABLE_BACKUP_EXPORT === 'true';
 const backupKey = process.env.BACKUP_EXPORT_KEY || '';
-const baseUrl = process.env.BASE_HTML_URL || 'https://raw.githubusercontent.com/mafiadjeck-cmd/mafiadjeck-cmd.github.io/main/praktikum-demo/base.html';
+const baseUrl = process.env.BASE_HTML_URL || 'https://raw.githubusercontent.com/mafiadjeck-cmd/practicum-kg/main/base.html';
 const allowedOrigins = new Set([
   'https://mafiadjeck-cmd.github.io',
+  'https://practicum.kg',
+  'https://www.practicum.kg',
   'http://localhost:3000',
   'http://127.0.0.1:3000'
 ]);
