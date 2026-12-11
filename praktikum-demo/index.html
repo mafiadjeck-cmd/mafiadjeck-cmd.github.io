@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Практикум — бухгалтерские курсы в Бишкеке</title>
   <meta name="description" content="Курсы бухучёта, 1С и налогообложения, бухгалтерские услуги и консультации в Бишкеке.">
-  <noscript><meta http-equiv="refresh" content="0;url=base.html"></noscript>
+<link rel="canonical" href="https://practicum.kg/">
   <style>
     body{margin:0;background:#f2f5f7;color:#041f32;font:17px/1.5 system-ui,sans-serif}
     main{max-width:45rem;padding:3rem 1.5rem;margin:auto}
@@ -42,6 +42,9 @@
         html = html
           .replace('data-content-key="text-009">Бухучёт, 1С и налоги с нуля за 1,5 месяца</span>', 'data-content-key="text-009">Бухучёт, 1С и налоги с нуля.</span>')
           .replace('data-content-key="text-010">Бухгалтердик эсеп, 1С жана салыктар — нөлдөн баштап 1,5 айда</span>', 'data-content-key="text-010">Бухгалтердик эсеп, 1С жана салыктар — нөлдөн баштап.</span>');
+        // Keep the migration canonical when rendering the CMS copy.
+        html = html.replace(/<head>([\s\S]*?)<\/head>/i, (_, head) =>
+          '<head>' + head.replace(/<link\b[^>]*\srel=["']canonical["'][^>]*>/gi, '') + "<link rel=\"canonical\" href=\"https://practicum.kg/\">" + '</head>');
         document.open();
         document.write(html);
         document.close();
