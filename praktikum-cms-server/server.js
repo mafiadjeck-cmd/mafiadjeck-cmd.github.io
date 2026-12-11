@@ -170,18 +170,38 @@ async function fallbackHtml(){
   return normalizePublicHtml(await r.text());
 }
 
+async function publishedHtml(){
+  await ensureRedis();
+  const html = await redis.get('praktikum:published:html');
+  return isCurrentLayout(html) ? html : fallbackHtml();
+}
+
 app.get('/site', async (req,res)=>{
   try{
-    await ensureRedis();
-    let html = await redis.get('praktikum:published:html');
-    if (!isCurrentLayout(html)) html = await fallbackHtml();
-    html = normalizePublicHtml(html);
+    const html = normalizePublicHtml(await publishedHtml());
     res.setHeader('Content-Type','text/html; charset=utf-8');
     res.setHeader('Cache-Control','no-store, max-age=0');
     res.send(html);
   }catch(e){
     console.error(e);
     res.status(500).type('text').send('Практикум временно недоступен');
+  }
+});
+
+app.get('/enrollment', async (req,res)=>{
+  res.setHeader('Cache-Control','no-store, max-age=0');
+  try{
+    const html = await publishedHtml();
+    const siteData = html.match(/<script\b[^>]*\sid=["']site-data["'][^>]*>([\s\S]*?)<\/script>/i);
+    const { groups } = siteData ? JSON.parse(siteData[1]) : {};
+    const publicGroups = (Array.isArray(groups) ? groups : [])
+      .filter(group => group?.status === 'published' && group.program === 'basics' && group.format === 'onsite')
+      .map(({program, format, teacher, start, price, scheduleRu, scheduleKy, status}) =>
+        ({program, format, teacher, start, price, scheduleRu, scheduleKy, status}));
+    res.json({groups:publicGroups});
+  }catch(e){
+    console.error('Enrollment fetch failed',e.message);
+    res.status(503).json({error:'enrollment_unavailable'});
   }
 });
 
