@@ -2,6 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const { createClient } = require('redis');
 const { exportEncryptedReadonly } = require('./backup/backup-export.cjs');
+const { withExternalImages } = require('./public-home.cjs');
 
 const app = express();
 app.disable('x-powered-by');
@@ -179,9 +180,10 @@ async function publishedHtml(){
 app.get('/site', async (req,res)=>{
   try{
     const html = normalizePublicHtml(await publishedHtml());
+    const publicDelivery = req.query.delivery === 'public-v1';
     res.setHeader('Content-Type','text/html; charset=utf-8');
-    res.setHeader('Cache-Control','no-store, max-age=0');
-    res.send(html);
+    res.setHeader('Cache-Control',publicDelivery ? 'private, no-cache' : 'no-store, max-age=0');
+    res.send(publicDelivery ? withExternalImages(html) : html);
   }catch(e){
     console.error(e);
     res.status(500).type('text').send('Практикум временно недоступен');
@@ -194,8 +196,11 @@ app.get('/enrollment', async (req,res)=>{
     const html = await publishedHtml();
     const siteData = html.match(/<script\b[^>]*\sid=["']site-data["'][^>]*>([\s\S]*?)<\/script>/i);
     const { groups } = siteData ? JSON.parse(siteData[1]) : {};
+    const online = req.query.format === 'online';
+    const program = online ? 'singleTax' : 'basics';
+    const format = online ? 'online' : 'onsite';
     const publicGroups = (Array.isArray(groups) ? groups : [])
-      .filter(group => group?.status === 'published' && group.program === 'basics' && group.format === 'onsite')
+      .filter(group => group?.status === 'published' && group.program === program && group.format === format)
       .map(({program, format, teacher, start, price, scheduleRu, scheduleKy, status}) =>
         ({program, format, teacher, start, price, scheduleRu, scheduleKy, status}));
     res.json({groups:publicGroups});
