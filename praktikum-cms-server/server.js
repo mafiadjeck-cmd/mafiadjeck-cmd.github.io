@@ -15,11 +15,9 @@ const backupExportEnabled = process.env.ENABLE_BACKUP_EXPORT === 'true';
 const backupKey = process.env.BACKUP_EXPORT_KEY || '';
 const baseUrl = process.env.BASE_HTML_URL || 'https://raw.githubusercontent.com/mafiadjeck-cmd/practicum-kg/main/base.html';
 const allowedOrigins = new Set([
-  'https://mafiadjeck-cmd.github.io',
   'https://practicum.kg',
   'https://www.practicum.kg',
-  'http://localhost:3000',
-  'http://127.0.0.1:3000'
+  ...(process.env.NODE_ENV==='development'?['http://localhost:3000','http://127.0.0.1:3000']:[])
 ]);
 
 if (!redisUrl) throw new Error('REDIS_URL is required');
@@ -27,7 +25,7 @@ if (!adminKey) throw new Error('ADMIN_KEY is required');
 if(backupExportEnabled && (backupKey.length<32 || safeEqual(backupKey,adminKey))) throw new Error('Dedicated BACKUP_EXPORT_KEY of at least 32 characters is required for export');
 
 const redis = createClient({ url: redisUrl });
-redis.on('error', err => console.error('Redis error', err));
+redis.on('error', err => console.error('Redis error', err.code || 'unavailable'));
 let redisReady = false;
 async function ensureRedis(){
   if (!redisReady){
@@ -70,7 +68,7 @@ function registerFailure(id){
   const item = failures.get(id) || {times:[],blockedUntil:0};
   item.times = item.times.filter(t => now - t < FAIL_WINDOW_MS);
   item.times.push(now);
-  if (item.times.length >= MAX_FAILURES) item.blockedUntil = now + BLOCK_MS;
+  if (item.times.length >= (id==='all-logins'?40:MAX_FAILURES)) item.blockedUntil = now + (id==='all-logins'?60000:BLOCK_MS);
   failures.set(id,item);
   return item.blockedUntil > now;
 }
@@ -94,13 +92,14 @@ function dayKey(date = new Date()){
 }
 function statsAuth(req,res){
   const id = clientId(req);
-  const wait = checkBlocked(id);
+  const wait = Math.max(checkBlocked(id),checkBlocked('all-logins'));
   if (wait > 0) {
     res.setHeader('Retry-After', String(Math.ceil(wait/1000)));
     res.status(429).json({ok:false,error:'too_many_attempts'});
     return false;
   }
   if (!safeEqual(req.get('X-Admin-Key'), adminKey)) {
+    registerFailure('all-logins');
     const blocked = registerFailure(id);
     if (blocked) res.setHeader('Retry-After', String(Math.ceil(BLOCK_MS/1000)));
     res.status(blocked ? 429 : 401).json({ok:false,error:blocked ? 'too_many_attempts' : 'unauthorized'});
@@ -137,6 +136,9 @@ app.use((req,res,next)=>{
   res.setHeader('Referrer-Policy','strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy','camera=(), microphone=(), geolocation=()');
   res.setHeader('X-Frame-Options','DENY');
+  res.setHeader('Content-Security-Policy',"default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; sandbox");
+  res.setHeader('Cache-Control','no-store');
+  res.setHeader('X-Robots-Tag','noindex, nofollow');
   const origin = req.headers.origin;
   if (origin && allowedOrigins.has(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
@@ -145,7 +147,7 @@ app.use((req,res,next)=>{
   if (req.method === 'POST' && origin && !allowedOrigins.has(origin)) {
     return res.status(403).json({ok:false,error:'origin_forbidden'});
   }
-  res.setHeader('Access-Control-Allow-Headers','Content-Type, X-Admin-Key');
+  res.setHeader('Access-Control-Allow-Headers','Content-Type, X-Admin-Key, Authorization');
   res.setHeader('Access-Control-Allow-Methods','GET,POST,OPTIONS');
   if (req.method === 'OPTIONS') {
     if (origin && !allowedOrigins.has(origin)) return res.sendStatus(403);
@@ -153,7 +155,71 @@ app.use((req,res,next)=>{
   }
   next();
 });
-app.use(express.json({ limit: '15mb', type:['application/json','text/plain','application/*+json'] }));
+// Only a short-lived opaque session grants editing rights. Restarting the service invalidates it.
+const { promisify } = require('node:util');
+const compress = promisify(require('node:zlib').gzip);
+const decompress = promisify(require('node:zlib').gunzip);
+const editorSessions = new Map();
+const sessionTTL=30*60*1000;
+const digest=value=>crypto.createHash('sha256').update(value).digest('hex');
+function sweep(){
+  const now=Date.now();
+  for(const [key,end] of editorSessions) if(end<=now)editorSessions.delete(key);
+  for(const [key,item] of failures)if(item.blockedUntil<=now && item.times.at(-1)<now-FAIL_WINDOW_MS)failures.delete(key);
+  for(const [map,age] of [[publishes,PUBLISH_WINDOW_MS],[eventsByIp,EVENT_WINDOW_MS]])
+    for(const [key,items] of map)if(!items.length||items.at(-1)<now-age)map.delete(key);
+}
+setInterval(sweep,60000).unref();
+function requireEditor(req,res,next){
+  const token=/^Bearer ([a-f0-9]{64})$/.exec(req.get('Authorization')||'')?.[1];
+  const id=token && digest(token);
+  if(!id || !(editorSessions.get(id)>Date.now()))return res.status(401).json({ok:false,error:'login_required'});
+  req.editorId=id;
+  next();
+}
+app.post('/admin/session',(req,res)=>{
+  if(!statsAuth(req,res))return;
+  sweep();
+  if(editorSessions.size>=100)return res.status(429).json({ok:false,error:'too_many_sessions'});
+  const token=crypto.randomBytes(32).toString('hex'),expires=Date.now()+sessionTTL;
+  editorSessions.set(digest(token),expires);
+  res.json({token,expiresIn:sessionTTL});
+});
+app.post('/admin/logout',requireEditor,(req,res)=>{
+  editorSessions.delete(req.editorId);
+  res.sendStatus(204);
+});
+const contentKey='praktikum:published:html', versionKey='praktikum:published:updatedAt', previousKey='praktikum:published:previous.gz';
+app.get('/admin/content',requireEditor,async(req,res)=>{
+  try{
+    await ensureRedis();
+    const [html,version,previous]=await redis.multi().get(contentKey).get(versionKey).exists(previousKey).exec();
+    if(req.query.previous==='1'){
+      const saved=await redis.get(previousKey);
+      if(!saved)return res.status(404).json({ok:false});
+      const source=await decompress(Buffer.from(saved,'base64'),{maxOutputLength:14*1024*1024});
+      return res.json({html:source.toString('utf8')});
+    }
+    res.json({html:isCurrentLayout(html)?html:await fallbackHtml(),version:version||'',previous:!!previous});
+  }catch{res.status(503).json({ok:false,error:'storage_unavailable'})}
+});
+function validContent(html){
+  const match=html.match(/<script id="site-data" type="application\/json">([\s\S]*?)<\/script>/);
+  if(!match)return false;
+  try{
+    const data=JSON.parse(match[1]),s=data.settings;
+    if(data.schemaVersion!==1||!s||!/^\+996\d{9}$/.test(s.phone)||!/^996\d{9}$/.test(s.whatsapp))return false;
+    if(!/^https:\/\/(?:www\.)?instagram\.com\//.test(s.instagram)||!/^https:\/\/(?:www\.)?threads\.(?:net|com)\//.test(s.threads))return false;
+    if(!['groups','videos','resources','questions'].every(k=>Array.isArray(data[k])&&data[k].length<=500&&data[k].every(v=>v&&typeof v==='object')))return false;
+    if(!data.questions.length||!data.groups.every(g=>g.status==='published'&&Number(g.price)>0))return false;
+    for(const r of data.resources){
+      if(r.url){const url=new URL(r.url);if(url.protocol!=='https:'||url.username||url.password||url.port)return false}
+      if(r.download&&(!/^[^/\\]+\.(csv|txt)$/i.test(r.download.filename)||!/^text\/(plain|csv)(;|$)/i.test(r.download.mime)))return false;
+    }
+    return true;
+  }catch{return false}
+}
+
 
 app.get('/', (req,res)=>res.json({ok:true,service:'praktikum-cms'}));
 app.get('/health', async (req,res)=>{
@@ -185,7 +251,7 @@ app.get('/site', async (req,res)=>{
     res.setHeader('Cache-Control',publicDelivery ? 'private, no-cache' : 'no-store, max-age=0');
     res.send(publicDelivery ? withExternalImages(html) : html);
   }catch(e){
-    console.error(e);
+    console.error('CMS request failed',e.code || 'unknown');
     res.status(500).type('text').send('Практикум временно недоступен');
   }
 });
@@ -219,7 +285,7 @@ app.get('/meta', async (req,res)=>{
   }catch(e){res.status(500).json({ok:false});}
 });
 
-app.post('/event', async (req,res)=>{
+app.post('/event', express.json({limit:'4kb',inflate:false,type:['application/json','text/plain']}), async (req,res)=>{
   try{
     const id = clientId(req);
     if (!allowEvent(id)) return res.status(429).json({ok:false,error:'rate_limited'});
@@ -262,9 +328,8 @@ app.post('/event', async (req,res)=>{
   }
 });
 
-app.get('/stats', async (req,res)=>{
+app.get('/stats', requireEditor, async (req,res)=>{
   try{
-    if (!statsAuth(req,res)) return;
     await ensureRedis();
     const days = Math.min(Math.max(parseInt(req.query.days || '30',10) || 30,7),90);
     const dates=[];
@@ -320,7 +385,7 @@ let backupExportInProgress=false;
 // activated in production without independent approval and a rollback plan.
 // Requires both admin and independent backup keys; archive encrypted before sending.
 let lastBackupExportAt=0;
-app.post('/backup/export', async (req,res)=>{
+app.post('/backup/export', express.json({limit:'4kb',inflate:false}), async (req,res)=>{
   if(!backupExportEnabled) return res.status(404).json({ok:false,error:'not_found'});
   if(!statsAuth(req,res))return;
   if(!safeEqual(req.get('X-Backup-Key'),backupKey)){
@@ -353,9 +418,8 @@ app.post('/backup/export', async (req,res)=>{
 });
 
 
-app.post('/publish', async (req,res)=>{
+app.post('/publish', requireEditor, express.json({limit:'15mb',inflate:false}), async (req,res)=>{
   try{
-    if (!statsAuth(req,res)) return;
     const id = clientId(req);
     if (!allowPublish(id)) return res.status(429).json({ok:false,error:'publish_rate_limited'});
 
@@ -369,18 +433,33 @@ app.post('/publish', async (req,res)=>{
     if (Buffer.byteLength(html,'utf8') > 12*1024*1024) {
       return res.status(413).json({ok:false,error:'html_too_large'});
     }
-    html = normalizePublicHtml(html);
+if(!validContent(html))return res.status(400).json({ok:false,error:'invalid_content'});
+    html=normalizePublicHtml(html);
     await ensureRedis();
-    const now = new Date().toISOString();
-    await redis.multi()
-      .set('praktikum:published:html', html)
-      .set('praktikum:published:updatedAt', now)
-      .exec();
+    const [current,version]=await redis.multi().get(contentKey).get(versionKey).exec();
+    const conflict=()=>res.status(409).json({ok:false,error:'changed'});
+    if(req.body.version!==(version||''))return conflict();
+    const prior=isCurrentLayout(current)?current:await fallbackHtml();
+    const backup=(await compress(prior)).toString('base64');
+    const now=new Date(Math.max(Date.now(),(Date.parse(version)||0)+1)).toISOString();
+    // Compare again at commit time. Store the previous source and new revision together.
+    const saved=await redis.eval(`
+      if (redis.call('GET',KEYS[2]) or '') ~= ARGV[1] then return 0 end
+      redis.call('MSET',KEYS[1],ARGV[2],KEYS[2],ARGV[3],KEYS[3],ARGV[4])
+      return 1`,{keys:[contentKey,versionKey,previousKey],arguments:[version||'',html,now,backup]});
+    if(saved!==1)return conflict();
     res.json({ok:true,updatedAt:now});
+
   }catch(e){
-    console.error(e);
+    console.error('CMS request failed',e.code || 'unknown');
     res.status(500).json({ok:false,error:'publish_failed'});
   }
+});
+
+app.use((err,req,res,next)=>{
+  if(res.headersSent)return next(err);
+  const code=[400,413,415].includes(err.status)?err.status:500;
+  res.status(code).json({ok:false,error:code===413?'too_large':'request_failed'});
 });
 
 (async()=>{

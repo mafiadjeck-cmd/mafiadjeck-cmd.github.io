@@ -16,7 +16,7 @@ const admin='SYNTHETIC_ADMIN_CREDENTIAL_DO_NOT_USE_IN_PRODUCTION';
 const backupKey='SYNTHETIC_BACKUP_2ND_FACTOR_ONLY_73_c9a3e3cbf9';
 const passphrase='Synthetic encryption test phrase is sufficiently long 1009!';
 const fakeHtml='<!doctype html><html lang="ru"><head><meta name="praktikum-layout" content="2026-11"><title>EXAMPLE</title></head><body>'
- +'<script id="site-data" type="application/json">{"synthetic":true}</script>'
+ +'<script id="site-data" type="application/json">{"synthetic":true,"schemaVersion":1,"settings":{"whatsapp":"996000000000","phone":"+996000000000","threads":"https://www.threads.net/@example","instagram":"https://instagram.com/example"},"questions":[{"id":"test"}],"groups":[],"resources":[],"videos":[]}</script>'
  +'<main>'+'Synthetic published training only! '.repeat(70)+'</main></body></html>';
 const report={checks:[],scope:'isolated-localhost-only',realClientData:false,originWrites:false};
 let app=null,clientA=null,clientB=null;
@@ -55,7 +55,13 @@ async function stopApp(){
 }
 async function request(route,{method='GET',adminCredential,backupCredential,body,origin}={}){
   const headers={};
-  if(adminCredential!==undefined)headers['X-Admin-Key']=adminCredential;
+  if(adminCredential!==undefined){
+    if(route==='/publish'||route.startsWith('/stats')||route.startsWith('/admin/content')){
+      const session=await request('/admin/session',{method:'POST',adminCredential});
+      assert.equal(session.status,200);
+      headers.Authorization='Bearer '+session.json.token;
+    }else headers['X-Admin-Key']=adminCredential;
+  }
   if(backupCredential!==undefined)headers['X-Backup-Key']=backupCredential;
   if(origin)headers.Origin=origin;
   if(body!==undefined)headers['Content-Type']='application/json';
@@ -88,7 +94,14 @@ async function run(){
   response=await request('/backup/export',{method:'POST',adminCredential:admin,backupCredential:backupKey,origin:'https://attacker.example',body:{passphrase}});
   check('unknown Origin blocked',response.status===403);
 
-  const p=await request('/publish',{method:'POST',adminCredential:admin,body:{html:fakeHtml}});
+  check('editor content requires a session',(await request('/admin/content')).status===401);
+  check('publishing requires a session',(await request('/publish',{method:'POST',body:{}})).status===401);
+  check('oversized events rejected',(await request('/event',{method:'POST',body:{text:'x'.repeat(5000)}})).status===413);
+  const initial=fakeHtml.replace('EXAMPLE','INITIAL');
+  await clientA.set('praktikum:published:html',initial);
+  const p=await request('/publish',{method:'POST',adminCredential:admin,body:{html:fakeHtml,version:''}});
+  check('previous version preserved',(await request('/admin/content?previous=1',{adminCredential:admin})).json.html===initial);
+  check('stale edit rejected',(await request('/publish',{method:'POST',adminCredential:admin,body:{html:initial,version:''}})).status===409);
   check('synthetic published HTML stored',p.status===200&&p.json?.ok===true);
   const event=await request('/event',{method:'POST',body:{event:'page_view',vid:'synthetic_visitor',source:'fixture',device:'mobile',lang:'RU'}});
   check('synthetic visit stored',event.status===204);
